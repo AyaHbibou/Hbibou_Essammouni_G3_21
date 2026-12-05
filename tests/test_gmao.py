@@ -1,11 +1,17 @@
 import json
 
+import pytest
+
 
 def lignes(gmao):
     con = gmao.connexion()
     rows = con.execute("SELECT * FROM ordres_travail ORDER BY id").fetchall()
     con.close()
     return rows
+
+
+def actions(gmao, oid):
+    return [j["action"] for j in gmao.journal(oid=oid)]
 
 
 def test_pas_d_ordre_si_le_niveau_n_est_pas_critique(base, faux_diag):
@@ -15,17 +21,12 @@ def test_pas_d_ordre_si_le_niveau_n_est_pas_critique(base, faux_diag):
     assert lignes(base) == []
 
 
-def test_critique_confirmee_donne_un_ordre_urgent_et_ouvert(base, faux_diag):
-    oid, action = base.creer_ordre(faux_diag())
-    o = lignes(base)[0]
-    assert action == "créé"
-    assert (o["urgence"], o["statut"]) == ("urgente", "ouvert")
-
-
-def test_critique_a_confirmer_attend_la_validation(base, faux_diag):
-    base.creer_ordre(faux_diag(confiance="à confirmer"))
-    o = lignes(base)[0]
-    assert (o["urgence"], o["statut"]) == ("haute", "à valider")
+def test_un_ordre_est_toujours_propose_a_valider(base, faux_diag):
+    base.creer_ordre(faux_diag(unit_id=1, confiance="confirmée"))
+    base.creer_ordre(faux_diag(unit_id=2, confiance="à confirmer"))
+    o1, o2 = lignes(base)
+    assert (o1["urgence"], o1["statut"]) == ("urgente", "à valider")
+    assert (o2["urgence"], o2["statut"]) == ("haute", "à valider")
 
 
 def test_un_seul_ordre_ouvert_par_moteur(base, faux_diag):
@@ -36,19 +37,71 @@ def test_un_seul_ordre_ouvert_par_moteur(base, faux_diag):
     assert lignes(base)[0]["rul_pessimiste"] == 15
 
 
-def test_un_ordre_confirme_ne_redescend_pas(base, faux_diag):
+def test_une_urgence_confirmee_ne_redescend_pas(base, faux_diag):
     base.creer_ordre(faux_diag())                          # confirmée
     base.creer_ordre(faux_diag(confiance="à confirmer"))   # puis une mesure plus hésitante
-    o = lignes(base)[0]
-    assert (o["urgence"], o["statut"]) == ("urgente", "ouvert")
+    assert lignes(base)[0]["urgence"] == "urgente"
+
+
+def test_un_ordre_valide_reste_valide_apres_une_nouvelle_mesure(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    base.decider(oid, "valider", "Technicien")
+    base.creer_ordre(faux_diag(cycle=101))
+    assert lignes(base)[0]["statut"] == "validé"
+    assert len(lignes(base)) == 1
+
+
+def test_valider_puis_clore_est_journalise(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    base.decider(oid, "valider", "Technicien")
+    assert lignes(base)[0]["statut"] == "validé"
+    base.decider(oid, "clore", "Technicien", "pièces remplacées")
+    assert lignes(base)[0]["statut"] == "clos"
+    assert actions(base, oid) == ["création", "validation", "clôture"]
+    assert base.journal(oid=oid)[-1]["motif"] == "pièces remplacées"
+
+
+def test_on_ne_peut_pas_clore_un_ordre_non_valide(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    with pytest.raises(base.DecisionImpossible):
+        base.decider(oid, "clore", "Technicien")
+    assert lignes(base)[0]["statut"] == "à valider"
+
+
+def test_un_refus_demande_un_motif(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    with pytest.raises(base.DecisionImpossible):
+        base.decider(oid, "refuser", "Technicien", "   ")
+    base.decider(oid, "refuser", "Technicien", "fausse alerte")
+    assert lignes(base)[0]["statut"] == "refusé"
+    assert actions(base, oid) == ["création", "refus"]
+
+
+def test_un_refus_bloque_la_re_proposition_puis_l_autorise(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag(cycle=100))
+    base.decider(oid, "refuser", "Technicien", "fausse alerte")
+    assert base.creer_ordre(faux_diag(cycle=105))[0] is None
+    assert len(lignes(base)) == 1
+    nouvel, action = base.creer_ordre(faux_diag(cycle=100 + base.DELAI_REEXAMEN))
+    assert action == "créé" and nouvel != oid
+    assert len(lignes(base)) == 2
+
+
+def test_decision_sur_un_ordre_inconnu(base):
+    with pytest.raises(base.OrdreIntrouvable):
+        base.decider(999, "valider", "Technicien")
+
+
+def test_le_nom_du_technicien_est_obligatoire(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    with pytest.raises(base.DecisionImpossible):
+        base.decider(oid, "valider", "")
 
 
 def test_un_ordre_clos_laisse_place_a_un_nouvel_ordre(base, faux_diag):
     oid, _ = base.creer_ordre(faux_diag())
-    con = base.connexion()
-    con.execute("UPDATE ordres_travail SET statut = 'clos' WHERE id = ?", (oid,))
-    con.commit()
-    con.close()
+    base.decider(oid, "valider", "Technicien")
+    base.decider(oid, "clore", "Technicien")
     oid2, action = base.creer_ordre(faux_diag(cycle=120))
     assert action == "créé" and oid2 != oid
 
