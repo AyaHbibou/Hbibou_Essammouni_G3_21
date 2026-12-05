@@ -35,3 +35,9 @@ def test_replanifier_deux_fois_donne_le_meme_resultat(base, faux_diag):
     premier = planifier()[["id", "creneau"]]
     second = planifier()[["id", "creneau"]]
     assert premier.equals(second)
+
+def test_un_ordre_refuse_n_est_pas_planifie(base, faux_diag):
+    oid, _ = base.creer_ordre(faux_diag())
+    base.decider(oid, "refuser", "Technicien", "fausse alerte")
+    df = planifier()
+    assert df["creneau"].isna().all()
