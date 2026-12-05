@@ -26,8 +26,10 @@ def planifier():
         if col not in colonnes:
             con.execute(f"ALTER TABLE ordres_travail ADD COLUMN {col} {typ}")
 
+    con.execute("UPDATE ordres_travail SET creneau = NULL, planification = NULL "
+                "WHERE statut IN ('clos', 'refusé')")
     ordres = con.execute("""SELECT id, unit_id, statut, rul_pessimiste FROM ordres_travail
-                            WHERE statut != 'clos'
+                            WHERE statut IN ('à valider', 'validé')
                             ORDER BY rul_pessimiste, id""").fetchall()
     charge = {}   # créneau -> nombre d'interventions déjà placées
 
